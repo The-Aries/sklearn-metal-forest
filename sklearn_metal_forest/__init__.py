@@ -1,7 +1,15 @@
-"""Train scikit-learn random forests on the Apple GPU with bit-identical results."""
+"""Train scikit-learn random forests on the GPU.
 
-from ._builder import MetalTreeBuilder
-from ._estimators import DecisionTreeRegressor, RandomForestRegressor, Unsupported
+* ``RandomForestRegressor`` / ``DecisionTreeRegressor``: bit-identical to
+  scikit-learn 1.10.0 (macOS arm64), trees built on the Apple GPU.
+* ``HistRandomForestRegressor`` / ``HistDecisionTreeRegressor``: a
+  deterministic integer-histogram algorithm whose fitted models are identical
+  on every backend (CPU on macOS or Linux, Apple GPU, NVIDIA GPU).
+"""
 
-__all__ = ["DecisionTreeRegressor", "RandomForestRegressor", "MetalTreeBuilder", "Unsupported"]
-__version__ = "0.1.0"
+from ._estimators import (DecisionTreeRegressor, HistDecisionTreeRegressor, HistRandomForestRegressor,
+                          RandomForestRegressor, Unsupported)
+
+__all__ = ["DecisionTreeRegressor", "RandomForestRegressor", "HistDecisionTreeRegressor",
+           "HistRandomForestRegressor", "Unsupported"]
+__version__ = "0.2.0.dev0"

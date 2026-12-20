@@ -24,6 +24,71 @@ Cython tree builder is replaced. The fitted `estimators_` are ordinary
 > On current Apple GPUs the exact path is slower than scikit-learn on the CPU
 > (see [Performance](#performance) and [Why it is slow](#why-it-is-slow)).
 
+## Deterministic histogram forest: the same model on every device
+
+`HistRandomForestRegressor` / `HistDecisionTreeRegressor` trade bit-identity
+*with scikit-learn's exact splitter* for something more useful in practice:
+**the fitted model is bit-identical on every machine and backend** — CPU on
+macOS or Linux (x86-64 or arm64), Apple GPU, NVIDIA GPU — and training is
+several times faster than scikit-learn on the CPU.
+
+```python
+forest = smf.HistRandomForestRegressor(n_estimators=64, max_depth=12, min_samples_leaf=10,
+                                       max_features=1.0, random_state=0)
+forest.hist_options = {"backend": "auto"}   # "auto" (CUDA if present, else CPU), "cpu", "cuda", "metal"
+forest.fit(X, Y, sample_weight=w)
+```
+
+How every source of floating-point disagreement is removed:
+
+* **Bins without arithmetic.** Each feature gets at most 256 bins whose edges
+  are values picked by integer positions in the sorted column.
+* **Integer sums.** Targets and weights are converted once to 64-bit
+  fixed-point integers. All node and histogram sums are integer sums, so the
+  order of accumulation (threads, atomics, devices) cannot change them. With
+  bootstrap the tree weights are integer counts and the sums are exact.
+* **One scoring rule.** A split's score is evaluated in binary64 by a single
+  fixed sequence of correctly rounded operations, never fused (`SPEC` in
+  `_hist_core.py`), with first-best tie breaking.
+* **Host-side outputs.** Node values and impurities are computed from the
+  integer sums by the same NumPy code everywhere.
+
+Work is divided by what each unit does well: the GPU builds the integer
+histograms of large nodes, the CPU (numba, all cores) handles small nodes and
+scans every histogram, and the share given to the GPU is re-balanced from the
+measured throughput of both. Because histograms are integers, the result does
+not depend on how the work was split.
+
+Verified: the test suite compares every backend with a pure-Python reference
+bit for bit; `tests/cross_device.py` trained the same forests on a Mac mini
+(M1: CPU, CPU+GPU), a MacBook Air (M5: CPU, CPU+GPU) and a Linux PC (x86-64
+CPU, CPU+GTX 750 via CUDA) and all six results were identical, node by node
+and prediction by prediction. Inputs must themselves be identical: building
+targets with BLAS (`X @ beta`) already differs in the last bit across
+platforms.
+
+Speed on synthetic data shaped like a weighted 34-output problem (770,293
+rows x 63 features x 34 outputs, `max_depth=12`, `min_samples_leaf=10`,
+`max_features=1.0`, bootstrap, 8 trees, machines also running other jobs):
+
+| Machine | scikit-learn (exact) | Histogram forest, CPU | Histogram forest, CPU + GPU |
+|---|---|---|---|
+| Mac mini M1, 4 threads | about 91 s ¹ | 28 s | slower (M1 GPU) ² |
+| Linux AMD FX-4300, 2 threads | — | 174 s | 155 s (GTX 750) |
+
+¹ Measured with 4 trees (45.5 s) and doubled.
+² Building histograms is limited by memory bandwidth and by scatter-add
+latency. On Apple silicon the GPU shares the CPU's memory, so the GPU adds
+little; on the M1 it is slower than the CPU and should not be used. The M5 GPU
+is about five times faster than the M1 GPU and helps when the CPU is busy with
+other work. A discrete GPU with its own memory (GTX 750) adds about 13 %.
+
+The results differ from scikit-learn's exact splitter because thresholds are
+restricted to bin edges. Prediction differences are of the same order as
+changing the random seed, typically somewhat larger (up to about twice the
+seed-to-seed difference at 64 trees in our tests), with essentially unchanged
+held-out error.
+
 ## Install
 
 ```bash

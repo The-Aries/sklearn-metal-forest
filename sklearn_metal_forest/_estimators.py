@@ -205,3 +205,89 @@ class RandomForestRegressor(_MetalMixin, _SkRandomForestRegressor):
 
         return self._metal_fit(lambda X, y, sample_weight: _SkRandomForestRegressor.fit(
             self, X, y, sample_weight=sample_weight), X, y, sample_weight, after=after)
+
+
+# ---------------------------------------------------------------------------
+# Deterministic histogram forests (identical results on every device)
+# ---------------------------------------------------------------------------
+
+_hist_builders: dict = {}
+
+
+def _check_hist_environment(est):
+    if sklearn.__version__ != SUPPORTED_SKLEARN:
+        raise Unsupported(f"scikit-learn {sklearn.__version__} is not supported ({SUPPORTED_SKLEARN} required)")
+    for name in ("max_leaf_nodes", "monotonic_cst", "categorical_features"):
+        if getattr(est, name, None) is not None:
+            raise Unsupported(f"{name} is not supported")
+    if getattr(est, "splitter", "best") != "best":
+        raise Unsupported("only splitter='best' is supported")
+    if est.criterion not in ("squared_error", "friedman_mse"):
+        raise Unsupported(f"criterion={est.criterion!r} is not supported")
+    if est.min_impurity_decrease > 0:
+        raise Unsupported("min_impurity_decrease > 0 is not supported")
+
+
+class _HistMixin:
+    """Fit through scikit-learn (validation, bootstrap, seeds) while growing the
+    trees with the deterministic histogram algorithm."""
+
+    hist_options: dict | None = None
+
+    def _hist_fit(self, sk_fit, X, y, sample_weight, *, after):
+        from ._hist_core import HistForestBuilder
+        _check_hist_environment(self)
+        saved = {"ccp_alpha": self.ccp_alpha}
+        if hasattr(self, "oob_score"):
+            saved["oob_score"] = self.oob_score
+        with _capture() as cap:
+            for k in saved:
+                setattr(self, k, 0.0 if k == "ccp_alpha" else False)
+            try:
+                sk_fit(X, y, sample_weight=sample_weight)
+            finally:
+                for k, v in saved.items():
+                    setattr(self, k, v)
+        options = dict(self.hist_options or {})
+        key = repr(sorted(options.items()))
+        builder = _hist_builders.get(key)
+        if builder is None:
+            builder = _hist_builders[key] = HistForestBuilder(**options)
+        groups = {}
+        for Xc, yc, job in cap.items:
+            groups.setdefault((id(Xc), id(yc)), (Xc, yc, []))[2].append(job)
+        self.hist_stats_ = [builder.build(Xc, yc, jobs) for Xc, yc, jobs in groups.values()]
+        after(cap.items, saved)
+        self.hist_backend_ = self.hist_stats_[0].backend if self.hist_stats_ else None
+        return self
+
+
+class HistDecisionTreeRegressor(_HistMixin, _SkDecisionTreeRegressor):
+    """Decision tree grown with the deterministic integer-histogram algorithm."""
+
+    def fit(self, X, y, sample_weight=None, check_input=True):
+        return self._hist_fit(lambda X, y, sample_weight: _SkDecisionTreeRegressor.fit(
+            self, X, y, sample_weight=sample_weight, check_input=check_input), X, y, sample_weight,
+            after=lambda items, saved: self._prune_tree())
+
+
+class HistRandomForestRegressor(_HistMixin, _SkRandomForestRegressor):
+    """Random forest whose trees are grown with the deterministic integer-histogram
+    algorithm: the same fitted model on every CPU and GPU backend."""
+
+    def fit(self, X, y, sample_weight=None):
+        def after(items, saved):
+            built = {id(job.tree) for _, _, job in items}
+            for est in self.estimators_:
+                if id(est.tree_) in built and saved["ccp_alpha"] > 0:
+                    est.ccp_alpha = saved["ccp_alpha"]
+                    est._prune_tree()
+            if saved.get("oob_score"):
+                X_v, y_v = items[0][0], items[0][1]
+                if callable(saved["oob_score"]):
+                    self._set_oob_score_and_attributes(X_v, y_v, scoring_function=saved["oob_score"])
+                else:
+                    self._set_oob_score_and_attributes(X_v, y_v)
+
+        return self._hist_fit(lambda X, y, sample_weight: _SkRandomForestRegressor.fit(
+            self, X, y, sample_weight=sample_weight), X, y, sample_weight, after=after)

@@ -4,24 +4,27 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sklearn-metal-forest"
-version = "0.1.0"
-description = "Train scikit-learn random forests on the Apple GPU (Metal) with bit-identical results"
+version = "0.2.0.dev0"
+description = "scikit-learn random forests on the GPU: bit-identical replay on Apple GPUs, and a deterministic histogram forest that gives identical models on every CPU and GPU"
 readme = "README.md"
 license = "BSD-3-Clause"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
     "scikit-learn==1.10.0",
-    "pyobjc-framework-Metal>=10",
+    "numba>=0.60",
+    "pyobjc-framework-Metal>=10; sys_platform == 'darwin'",
 ]
 classifiers = [
     "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
 [project.optional-dependencies]
 test = ["pytest"]
+cuda = ["cupy-cuda12x[ctk]"]
 
 [project.urls]
 Homepage = "https://github.com/The-Aries/sklearn-metal-forest"

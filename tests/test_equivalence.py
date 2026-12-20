@@ -29,7 +29,7 @@ def make_data(kind, n=1500, p=8, k=3, seed=0):
         X[::7, 1] = -0.0                         # signed zeros tie with +0
     y = X[:, :3].astype(np.float64) @ rng.normal(size=(3, k)) + rng.normal(size=(n, k))
     if kind == "scaled":
-        y *= np.array([1e-6, 1.0, 1e9][:k])
+        y *= np.resize([1e-6, 1.0, 1e9], k)
     return X, y
 
 
