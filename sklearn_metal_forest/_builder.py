@@ -26,7 +26,7 @@ NI_N, ND_N = 32, 16
 NI_ACTIVE, NI_START, NI_END, NI_PAR, NI_DEPTH, NI_FIRST, NI_NKNOWN, NI_SPLIT = range(8)
 NI_NTOTAL, NI_NSEQ, NI_NVISIT, NI_FOUND, NI_BFEAT, NI_BPOS, NI_BPPREV, NI_MAXFEAT = range(8, 16)
 NI_MAXDEPTH, NI_MSS, NI_MSL, NI_RAND = 18, 19, 20, 21
-NI_SWNONE, NI_SPEC, NI_ARCOFF = 26, 27, 28
+NI_SWNONE, NI_SPEC, NI_ARCOFF, NI_FULL, NI_AMBIG = 26, 27, 28, 30, 31
 ND_WN, ND_SQ, ND_IMP, ND_MWL, ND_WNS, ND_WL = 0, 1, 2, 3, 4, 6
 ND_IMPL, ND_IMPR, ND_IMPROVE, ND_THR = 8, 9, 10, 11
 FT_N, SI_N, SI_DONE = 8, 8, 5
@@ -67,6 +67,7 @@ class BuildStats:
     batch_size: int = 0
     nodes: int = 0
     resynced_trees: int = 0
+    ambiguous_nodes: int = 0
     extra: dict = field(default_factory=dict)
 
 
@@ -163,7 +164,7 @@ class MetalTreeBuilder:
             "ND": dev.buffer(8 * B * ND_N),
             "SUM": dev.buffer(8 * B * 3 * K),
             "FT": dev.buffer(4 * B * FT_N * F),
-            "SC": dev.buffer(8 * B * F * (K + 2)),
+            "SC": dev.buffer(8 * B * F * (K + 3)),
             "SI": dev.buffer(4 * B * F * SI_N),
             "V": dev.buffer(4 * B * F * M),
             "AB": dev.buffer(4 * B * K),
@@ -241,6 +242,7 @@ class MetalTreeBuilder:
                 NI[t, NI_FIRST] = 1 if rec.parent == -1 else 0
                 NI[t, NI_NKNOWN] = rec.n_constant
                 NI[t, NI_ARCOFF] = arc_used[t]
+                NI[t, NI_FULL] = 0
                 NDf[t, ND_IMP] = rec.impurity
                 max_m = max(max_m, m)
             nchunk = max(1, -(-max_m // R))
@@ -257,18 +259,25 @@ class MetalTreeBuilder:
                 batch.dispatch("scan", B * F * 32, buffers, self._params(c), tg=32)
             self._tail(batch, buffers, B, F, nchunk, p0)
             stats.gpu_seconds += batch.commit().wait()
-            extra_c = scan_chunks
-            while True:  # rare: a scan needed more chunks than encoded
-                active = (NI[:, NI_ACTIVE] == 1) & (NI[:, NI_SPLIT] == 1)
-                nv = NI[:, NI_NVISIT]
-                if not any(active[t] and not SI[t, :nv[t], SI_DONE].all() for t in range(B)):
-                    break
+            self._finish_scans(NI, SI, B, F, scan_chunks, nchunk, buffers, p0, stats)
+            ambiguous = np.flatnonzero((NI[:, NI_ACTIVE] == 1) & (NI[:, NI_AMBIG] == 1))
+            if ambiguous.size:
+                # Some proxies of tied features were only known within a bound and
+                # could not separate the winner: replay every tied order exactly.
+                stats.ambiguous_nodes += int(ambiguous.size)
+                saved = NI[:, NI_ACTIVE].copy()
+                NI[:, NI_ACTIVE] = 0
+                NI[ambiguous, NI_ACTIVE] = 1
+                NI[ambiguous, NI_FULL] = 1
+                NI[ambiguous, NI_AMBIG] = 0
                 batch = _metal.Batch(self.dev)
-                for c in range(extra_c, extra_c + scan_chunks):
+                batch.dispatch("chain_sort", B * F, buffers, p0, tg=32)
+                for c in range(scan_chunks):
                     batch.dispatch("scan", B * F * 32, buffers, self._params(c), tg=32)
-                extra_c += scan_chunks
                 self._tail(batch, buffers, B, F, nchunk, p0)
                 stats.gpu_seconds += batch.commit().wait()
+                self._finish_scans(NI, SI, B, F, scan_chunks, nchunk, buffers, p0, stats)
+                NI[:, NI_ACTIVE] = saved
             stats.steps += 1
             for t, rec in enumerate(recs):
                 if rec is None:
@@ -327,6 +336,21 @@ class MetalTreeBuilder:
                                    "nodes": nd, "values": vals})
             stats.nodes += len(arr)
         return failed
+
+    def _finish_scans(self, NI, SI, B, F, scan_chunks, nchunk, buffers, p0, stats):
+        """Run more scan chunks if any scan did not finish (rare), then redo the tail."""
+        extra_c = scan_chunks
+        while True:
+            active = (NI[:, NI_ACTIVE] == 1) & (NI[:, NI_SPLIT] == 1)
+            nv = NI[:, NI_NVISIT]
+            if not any(active[t] and not SI[t, :nv[t], SI_DONE].all() for t in range(B)):
+                return
+            batch = _metal.Batch(self.dev)
+            for c in range(extra_c, extra_c + scan_chunks):
+                batch.dispatch("scan", B * F * 32, buffers, self._params(c), tg=32)
+            extra_c += scan_chunks
+            self._tail(batch, buffers, B, F, nchunk, p0)
+            stats.gpu_seconds += batch.commit().wait()
 
     def _tail(self, batch, buffers, B, F, nchunk, p0):
         batch.dispatch("decide", B, buffers, p0, tg=32)

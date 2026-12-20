@@ -1,0 +1,18 @@
+{
+  "args": {
+    "rows": 100000,
+    "features": 63,
+    "outputs": 34,
+    "trees": 64,
+    "max_depth": 12,
+    "min_samples_leaf": 10,
+    "backend": "sklearn",
+    "n_jobs": 4,
+    "save": "benchmarks/results/ref_100k_64.pkl",
+    "compare": null
+  },
+  "machine": "arm64",
+  "chip": "Apple M1",
+  "sklearn_seconds": 85.04620854201494,
+  "peak_rss_mb_after_sklearn": 400.515625
+}

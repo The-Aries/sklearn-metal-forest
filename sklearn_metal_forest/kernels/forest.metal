@@ -55,6 +55,9 @@ inline f64 shuffle64(f64 v, ushort lane) {
 #define NI_SPEC 27
 #define NI_ARCOFF 28
 #define NI_GEB 29
+#define NI_FULL 30
+#define NI_AMBIG 31
+#define NI_TRAIL 16
 
 // ---- per-tree double fields (ND) ----
 #define ND_N 16
@@ -81,6 +84,7 @@ inline f64 shuffle64(f64 v, ushort lane) {
 #define FT_SEQ 4
 #define FT_VISIT 5
 #define FT_CHAIN 6
+#define FT_EXACT 7
 
 // ---- scan state per (tree, visited feature) ----
 #define SI_N 8
@@ -90,6 +94,7 @@ inline f64 shuffle64(f64 v, ushort lane) {
 #define SI_BPPREV 3
 #define SI_FOUND 4
 #define SI_DONE 5
+#define SI_AMBIG 6
 
 constant f64 F64_EPS = 0x3CB0000000000000UL;   // np.finfo(float64).eps
 constant f64 F64_TWO = 0x4000000000000000UL;
@@ -266,6 +271,7 @@ kernel void draw(BUFFERS, uint t [[thread_position_in_grid]]) {
     device int *seq = ft(FT, P, t, FT_SEQ);
     device int *visit = ft(FT, P, t, FT_VISIT);
     device int *chain = ft(FT, P, t, FT_CHAIN);
+    device int *exact = ft(FT, P, t, FT_EXACT);
     uint state = uint(ni[NI_RAND]);
     int n_features = int(P.F), max_features = ni[NI_MAXFEAT];
     int f_i = n_features, n_visited = 0, n_found = 0, n_drawn = 0;
@@ -290,6 +296,7 @@ kernel void draw(BUFFERS, uint t [[thread_position_in_grid]]) {
         }
         f_i -= 1;
         int tmp = features[f_i]; features[f_i] = features[f_j]; features[f_j] = tmp;
+        exact[nvisit] = nseq - 1;   // seq index, converted to a flag below
         visit[nvisit++] = feat;
     }
     for (int i = 0; i < n_known; ++i) features[i] = constant_features[i];
@@ -302,6 +309,16 @@ kernel void draw(BUFFERS, uint t [[thread_position_in_grid]]) {
     for (int i = 0; i < nseq; ++i)
         if (tied[seq[i]] && (i == 0 || !tied[seq[i - 1]])) chain[nchain++] = i;
     ni[NI_NCHAIN] = nchain;
+    // Only the tied features after the last tie-free sorted feature determine
+    // the final sample order; their orders are replayed exactly before the scan.
+    int trail = 0;
+    for (int i = 0; i < nseq; ++i) if (!tied[seq[i]]) trail = i + 1;
+    ni[NI_TRAIL] = trail;
+    for (int vi = 0; vi < nvisit; ++vi) {
+        int si_ = exact[vi];
+        exact[vi] = (!tied[seq[si_]] || si_ >= trail) ? 1 : 0;
+    }
+    ni[NI_AMBIG] = 0;
 }
 
 // ---- scikit-learn simultaneous_sort(use_three_way_partition=True) ----
@@ -400,12 +417,14 @@ kernel void chain_sort(BUFFERS, uint gid [[thread_position_in_grid]]) {
     uint t = gid / P.F, c = gid % P.F;
     if (t >= P.B) return;
     device int *ni = NI + t * NI_N;
-    if (!ni[NI_ACTIVE] || !ni[NI_SPLIT] || int(c) >= ni[NI_NCHAIN]) return;
+    if (!ni[NI_ACTIVE] || !ni[NI_SPLIT]) return;
+    bool full = ni[NI_FULL] != 0;
+    if (full ? int(c) >= ni[NI_NCHAIN] : (c != 0 || ni[NI_TRAIL] >= ni[NI_NSEQ])) return;
     int start = ni[NI_START], end = ni[NI_END], m = end - start;
     uint par = uint(ni[NI_PAR]);
     device const int *seq = ft(FT, P, t, FT_SEQ);
     device const int *tied = ft(FT, P, t, FT_TIED);
-    int i = ft(FT, P, t, FT_CHAIN)[c];
+    int i = full ? ft(FT, P, t, FT_CHAIN)[c] : ni[NI_TRAIL];
     int nseq = ni[NI_NSEQ];
     device const int *src = i == 0 ? (S + ulong(t) * P.M) : list_ptr(L, P, par, t, uint(seq[i - 1]));
     for (; i < nseq && tied[seq[i]]; ++i) {
@@ -434,7 +453,7 @@ kernel void scan(BUFFERS, uint tid [[thread_position_in_grid]]) {
     device int *ni = NI + t * NI_N;
     if (!ni[NI_ACTIVE] || !ni[NI_SPLIT] || int(vi) >= ni[NI_NVISIT]) return;
     device int *si = SI + gid * SI_N;
-    device ulong *sc = SC + ulong(gid) * (P.K + 2);
+    device ulong *sc = SC + ulong(gid) * (P.K + 3);
     if (P.chunk > 0 && si[SI_DONE]) return;
     int start = ni[NI_START], end = ni[NI_END];
     uint f = uint(ft(FT, P, t, FT_VISIT)[vi]);
@@ -448,17 +467,27 @@ kernel void scan(BUFFERS, uint tid [[thread_position_in_grid]]) {
     bool use_filter = ni[NI_FILTER] != 0 && !DISABLE_FILTER;
     uint kpl = (P.K + 31u) >> 5;
     f64 sl[MAXKPL];
-    int pos, p, bpos, bpprev, found;
+    int pos, p, bpos, bpprev, found, ambig;
     f64 wl, best;
+    float bdelta;  // order-uncertainty bound of the best proxy (scaled units)
+    // A tied feature that is not in the trailing chain is scanned in a sorted
+    // order whose ties may differ from scikit-learn's. Its proxies are then
+    // only known within a rigorous bound; exact features have bound 0.
+    bool exact = ni[NI_FULL] != 0 || ft(FT, P, t, FT_EXACT)[vi] != 0;
     if (P.chunk == 0) {
         for (uint j = 0; j < kpl; ++j) sl[j] = 0UL;
-        wl = 0UL; best = F64_NEG_INF;
-        pos = start; p = start; bpos = end; bpprev = end; found = 0;
+        wl = 0UL; best = F64_NEG_INF; bdelta = 0.0f;
+        pos = start; p = start; bpos = end; bpprev = end; found = 0; ambig = 0;
     } else {
         for (uint j = 0; j < kpl; ++j) { uint k = lane + 32u * j; sl[j] = k < P.K ? sc[k] : 0UL; }
-        wl = sc[P.K]; best = sc[P.K + 1];
+        wl = sc[P.K]; best = sc[P.K + 1]; bdelta = as_type<float>(uint(sc[P.K + 2]));
         pos = si[SI_POS]; p = si[SI_P]; bpos = si[SI_BPOS]; bpprev = si[SI_BPPREV]; found = si[SI_FOUND];
+        ambig = si[SI_AMBIG];
     }
+    int m_node = end - start;
+    // gamma_m = m u / (1 - m u), u = 2^-53, times a safety factor
+    float gam = exact ? 0.0f : 8.0f * float(m_node) * 1.12e-16f;
+    float ab_scale = 1.0f + float(m_node) * 7.0e-8f + 2.5e-7f;
     float bestf = found ? f64_to_float_scaled(best, 2 * shs - shw) * (1.0f - 4.0e-7f) : -INFINITY;
     float Kf = float(P.K);
     uint kproxy = P.K >= 4 ? (P.K & ~3u) : 0u;
@@ -499,9 +528,13 @@ kernel void scan(BUFFERS, uint tid [[thread_position_in_grid]]) {
         pos = p;
         f64 wr = f64_sub(wn, wl);
         if (f64_lt(wl, mwl) || f64_lt(wr, mwl)) continue;
-        if (found && use_filter && isfinite(bestf)) {
+        float delta = 0.0f;
+        bool need_float = (found && use_filter && isfinite(bestf)) || !exact;
+        float approx = 0.0f, bound = 0.0f;
+        if (need_float) {
             float wlf = f64_to_float_scaled(wl, shw), wrf = f64_to_float_scaled(wr, shw);
-            float sl2 = 0.0f, sr2 = 0.0f, err = 0.0f;
+            float wnf = f64_to_float_scaled(wn, shw);
+            float sl2 = 0.0f, sr2 = 0.0f, err = 0.0f, dl = 0.0f, dr = 0.0f;
             for (uint j = 0; j < kpl; ++j) {
                 uint k = lane + 32u * j;
                 if (k < P.K) {
@@ -511,13 +544,27 @@ kernel void scan(BUFFERS, uint tid [[thread_position_in_grid]]) {
                     sl2 += a * a;
                     sr2 += r * r;
                     err += ab * (fabs(r) + ab);
+                    if (!exact) {
+                        float dk = 2.0f * gam * ab * ab_scale;   // bound on |sum_left[k] difference|
+                        dl += (2.0f * fabs(a) + dk) * dk;
+                        dr += (2.0f * fabs(r) + dk) * dk + 4.0e-16f * fabs(r) * fabs(r);
+                    }
                 }
             }
             sl2 = simd_sum(sl2); sr2 = simd_sum(sr2); err = simd_sum(err);
-            float approx = sl2 / wlf + sr2 / wrf;
-            float bound = approx * (Kf + 8.0f) * 2.4e-7f + err * 1.5e-6f / wrf + sl2 * 5.0e-7f / wlf + 1e-30f;
-            if (isfinite(approx) && isfinite(bound) && approx + bound < bestf) continue;
+            approx = sl2 / wlf + sr2 / wrf;
+            bound = approx * (Kf + 8.0f) * 2.4e-7f + err * 1.5e-6f / wrf + sl2 * 5.0e-7f / wlf + 1e-30f;
+            if (!exact) {
+                dl = simd_sum(dl); dr = simd_sum(dr);
+                float dw = gam * wnf;                          // bound on |weighted_n_left difference|
+                float wlm = wlf * (1.0f - 1e-6f) - dw, wrm = wrf * (1.0f - 1e-6f) - dw;
+                if (wlm <= 0.0f || wrm <= 0.0f) delta = INFINITY;
+                else delta = 2.0f * (dl / wlm + dr / wrm + sl2 * dw / (wlf * wlm) + sr2 * dw / (wrf * wrm)
+                                     + approx * (Kf + 4.0f) * 4.5e-16f) + 1e-30f;
+            }
         }
+        if (found && use_filter && isfinite(bestf) && isfinite(approx) && isfinite(bound) &&
+            approx + bound + delta < bestf - bdelta) continue;
         // exact proxy_impurity_improvement (sequential over k, computed by every lane)
         f64 pl = 0UL, pr = 0UL;
         for (uint k = 0; k < P.K; ++k) {
@@ -532,16 +579,23 @@ kernel void scan(BUFFERS, uint tid [[thread_position_in_grid]]) {
             }
         }
         f64 proxy = f64_add(f64_div(pl, wl), f64_div(pr, wr));
+        if (!exact && found) {
+            // intervals [proxy - delta, proxy + delta] and [best - bdelta, best + bdelta]
+            float pf = f64_to_float_scaled(proxy, 2 * shs - shw);
+            float bf = f64_to_float_scaled(best, 2 * shs - shw);
+            float slack = (fabs(pf) + fabs(bf)) * 4.0e-7f;
+            if (fabs(pf - bf) <= delta + bdelta + slack) ambig = 1;
+        }
         if (!found || f64_gt(proxy, best)) {
-            best = proxy; bpos = p; bpprev = p_prev; found = 1;
+            best = proxy; bpos = p; bpprev = p_prev; found = 1; bdelta = delta;
             bestf = f64_to_float_scaled(best, 2 * shs - shw) * (1.0f - 4.0e-7f);
         }
     }
     for (uint j = 0; j < kpl; ++j) { uint k = lane + 32u * j; if (k < P.K) sc[k] = sl[j]; }
     if (lane == 0) {
-        sc[P.K] = wl; sc[P.K + 1] = best;
+        sc[P.K] = wl; sc[P.K + 1] = best; sc[P.K + 2] = as_type<uint>(bdelta);
         si[SI_POS] = pos; si[SI_P] = p; si[SI_BPOS] = bpos; si[SI_BPPREV] = bpprev;
-        si[SI_FOUND] = found; si[SI_DONE] = p >= end ? 1 : 0;
+        si[SI_FOUND] = found; si[SI_DONE] = p >= end ? 1 : 0; si[SI_AMBIG] = ambig;
     }
 }
 
@@ -552,17 +606,37 @@ kernel void decide(BUFFERS, uint t [[thread_position_in_grid]]) {
     if (!ni[NI_ACTIVE] || !ni[NI_SPLIT]) return;
     device ulong *nd = ND + t * ND_N;
     device const int *visit = ft(FT, P, t, FT_VISIT);
+    int shs = ni[NI_SHIFT_S], shw = ni[NI_SHIFT_W];
+    int nvisit = ni[NI_NVISIT];
+    // scikit-learn keeps the first strictly better feature in visit order.
     int found = 0, bvi = 0;
     f64 best = F64_NEG_INF;
-    for (int vi = 0; vi < ni[NI_NVISIT]; ++vi) {
+    for (int vi = 0; vi < nvisit; ++vi) {
         uint gid = t * P.F + uint(vi);
-        device const int *si = SI + gid * SI_N;
-        if (!si[SI_FOUND]) continue;
-        f64 v = SC[ulong(gid) * (P.K + 2) + P.K + 1];
+        if (!SI[gid * SI_N + SI_FOUND]) continue;
+        f64 v = SC[ulong(gid) * (P.K + 3) + P.K + 1];
         if (!found || f64_gt(v, best)) { best = v; bvi = vi; found = 1; }
     }
     ni[NI_FOUND] = found;
     if (!found) return;
+    // Certify the choice when some proxies are only known within a bound.
+    uint wg = t * P.F + uint(bvi);
+    float wd = as_type<float>(uint(SC[ulong(wg) * (P.K + 3) + P.K + 2]));
+    bool ambiguous = wd > 0.0f && SI[wg * SI_N + SI_AMBIG] != 0;
+    if (!ambiguous) {
+        float wf = f64_to_float_scaled(best, 2 * shs - shw);
+        for (int vi = 0; vi < nvisit && !ambiguous; ++vi) {
+            if (vi == bvi) continue;
+            uint gid = t * P.F + uint(vi);
+            if (!SI[gid * SI_N + SI_FOUND]) continue;
+            float d = as_type<float>(uint(SC[ulong(gid) * (P.K + 3) + P.K + 2]));
+            if (d == 0.0f && wd == 0.0f) continue;   // both exact: the comparison above is exact
+            float vf = f64_to_float_scaled(SC[ulong(gid) * (P.K + 3) + P.K + 1], 2 * shs - shw);
+            float slack = (fabs(vf) + fabs(wf)) * 4.0e-7f;
+            if (!(vf + d + wd + slack < wf)) ambiguous = true;
+        }
+    }
+    if (ambiguous && !ni[NI_FULL]) { ni[NI_AMBIG] = 1; ni[NI_FOUND] = 0; return; }
     uint gid = t * P.F + uint(bvi);
     int f = visit[bvi];
     int bpos = SI[gid * SI_N + SI_BPOS], bpprev = SI[gid * SI_N + SI_BPPREV];

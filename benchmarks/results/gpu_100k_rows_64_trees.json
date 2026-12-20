@@ -1,0 +1,23 @@
+{
+  "args": {
+    "rows": 100000,
+    "features": 63,
+    "outputs": 34,
+    "trees": 64,
+    "max_depth": 12,
+    "min_samples_leaf": 10,
+    "backend": "gpu",
+    "n_jobs": -1,
+    "save": "benchmarks/results/gpu_100k_64.pkl",
+    "compare": null
+  },
+  "machine": "arm64",
+  "chip": "Apple M5",
+  "gpu_seconds": 643.3321729170275,
+  "gpu_busy_seconds": 524.0796883353614,
+  "gpu_prepare_seconds": 1.7191925829974934,
+  "gpu_steps": 5129,
+  "gpu_batch_size": 64,
+  "gpu_resynced_trees": 0,
+  "peak_rss_mb_after_gpu": 1825.03125
+}
