@@ -78,6 +78,9 @@ class Device:
         return int(self.device.recommendedMaxWorkingSetSize())
 
 
+PROFILE: dict | None = None  # set to {} to time every dispatch separately
+
+
 class Batch:
     """Encode several dispatches into one command buffer."""
 
@@ -98,6 +101,13 @@ class Batch:
             enc.setBytes_length_atIndex_(params, len(params), len(buffers))
         tg = min(tg, int(pso.maxTotalThreadsPerThreadgroup()))
         enc.dispatchThreads_threadsPerThreadgroup_(Metal.MTLSizeMake(n, 1, 1), Metal.MTLSizeMake(tg, 1, 1))
+        if PROFILE is not None:
+            enc.endEncoding()
+            self.cb.commit()
+            self.cb.waitUntilCompleted()
+            PROFILE[name] = PROFILE.get(name, 0.0) + float(self.cb.GPUEndTime() - self.cb.GPUStartTime())
+            self.cb = self.dev.queue.commandBuffer()
+            self.enc = self.cb.computeCommandEncoder()
 
     def commit(self):
         self.enc.endEncoding()

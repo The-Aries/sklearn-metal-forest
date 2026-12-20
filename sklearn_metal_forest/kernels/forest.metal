@@ -13,8 +13,17 @@ struct Params {
     uint M;        // per-tree capacity of the sample arrays
     uint chunk;    // chunk index for resumable kernels
     uint rows;     // rows processed per chunk
-    uint pad;
+    uint arc_cap;  // per-tree capacity of the order archive
 };
+
+#define MAXKPL 4   // outputs per SIMD lane: K <= 128
+
+inline f64 shuffle64(f64 v, ushort lane) {
+    uint2 h = as_type<uint2>(v);
+    h.x = simd_shuffle(h.x, lane);
+    h.y = simd_shuffle(h.y, lane);
+    return as_type<ulong>(h);
+}
 
 // ---- per-tree integer fields (NI) ----
 #define NI_N 32
@@ -43,6 +52,9 @@ struct Params {
 #define NI_SHIFT_W 24
 #define NI_FILTER 25
 #define NI_SWNONE 26
+#define NI_SPEC 27
+#define NI_ARCOFF 28
+#define NI_GEB 29
 
 // ---- per-tree double fields (ND) ----
 #define ND_N 16
@@ -98,7 +110,8 @@ constant f64 F64_NEG_INF = 0xFFF0000000000000UL;
     device int *SI [[buffer(10)]], \
     device float *V [[buffer(11)]], \
     device float *AB [[buffer(12)]], \
-    constant Params &P [[buffer(13)]]
+    device int *ARC [[buffer(13)]], \
+    constant Params &P [[buffer(14)]]
 
 inline device int *list_ptr(device int *L, constant Params &P, uint par, uint t, uint f) {
     return L + ((ulong(par) * P.B + t) * P.F + f) * ulong(P.M);
@@ -121,8 +134,8 @@ inline f64 wv(device const ulong *W, constant Params &P, uint t, int i) {
 // Thread j < K: sum_total[k]; j == K: weighted_n_node_samples;
 // j == K + 1: sq_sum_total (p-major over k, one sequential chain).
 // ------------------------------------------------------------------------
-kernel void node_init(BUFFERS, uint gid [[thread_position_in_grid]]) {
-    uint t = gid / (P.K + 2), j = gid % (P.K + 2);
+kernel void node_init(BUFFERS, uint tid [[thread_position_in_grid]]) {
+    uint lane = tid & 31u, t = tid >> 5;
     if (t >= P.B) return;
     device int *ni = NI + t * NI_N;
     if (!ni[NI_ACTIVE]) return;
@@ -132,60 +145,76 @@ kernel void node_init(BUFFERS, uint gid [[thread_position_in_grid]]) {
     device const int *s = S + ulong(t) * P.M;
     device ulong *nd = ND + t * ND_N;
     device ulong *st = SUM + ulong(t) * 3 * P.K;
-    if (j < P.K) {
-        f64 acc = P.chunk == 0 ? 0UL : st[j];
-        float ab = P.chunk == 0 ? 0.0f : AB[t * P.K + j];
-        for (int p = lo; p < hi; ++p) {
-            int i = s[p];
-            f64 wy = f64_mul(wv(W, P, t, i), yv(Y, P, i, j));
-            acc = f64_add(acc, wy);
-            ab += fabs(f64_to_float_scaled(wy, 0));
+    uint kpl = (P.K + 31u) >> 5;
+    f64 acc[MAXKPL];
+    float ab[MAXKPL];
+    for (uint j = 0; j < kpl; ++j) {
+        uint k = lane + 32u * j;
+        acc[j] = (P.chunk == 0 || k >= P.K) ? 0UL : st[k];
+        ab[j] = (P.chunk == 0 || k >= P.K) ? 0.0f : AB[t * P.K + k];
+    }
+    f64 wn = P.chunk == 0 ? 0UL : nd[ND_WN];
+    for (int p = lo; p < hi; ++p) {
+        int i = s[p];
+        f64 w = wv(W, P, t, i);
+        for (uint j = 0; j < kpl; ++j) {
+            uint k = lane + 32u * j;
+            if (k < P.K) {
+                f64 wy = f64_mul(w, yv(Y, P, i, k));
+                acc[j] = f64_add(acc[j], wy);
+                ab[j] += fabs(f64_to_float_scaled(wy, 0));
+            }
         }
-        st[j] = acc;
-        AB[t * P.K + j] = ab;
-    } else if (j == P.K) {
-        f64 acc = P.chunk == 0 ? 0UL : nd[ND_WN];
-        for (int p = lo; p < hi; ++p) acc = f64_add(acc, wv(W, P, t, s[p]));
-        nd[ND_WN] = acc;
-    } else {
-        f64 acc = P.chunk == 0 ? 0UL : nd[ND_SQ];
+        wn = f64_add(wn, w);
+    }
+    for (uint j = 0; j < kpl; ++j) {
+        uint k = lane + 32u * j;
+        if (k < P.K) { st[k] = acc[j]; AB[t * P.K + k] = ab[j]; }
+    }
+    if (lane == 0) nd[ND_WN] = wn;
+    if (lane == 0 && !ni[NI_SPEC]) {
+        // synchronous mode: sq_sum_total, one sequential chain (p-major over k)
+        f64 sq = P.chunk == 0 ? 0UL : nd[ND_SQ];
         for (int p = lo; p < hi; ++p) {
             int i = s[p];
             f64 w = wv(W, P, t, i);
             for (uint k = 0; k < P.K; ++k) {
                 f64 y = yv(Y, P, i, k);
-                acc = f64_fma(f64_mul(w, y), y, acc);
+                sq = f64_fma(f64_mul(w, y), y, sq);
             }
         }
-        nd[ND_SQ] = acc;
+        nd[ND_SQ] = sq;
     }
 }
 
 // Node values, root impurity and the pre-split leaf test.
-kernel void node_eval(BUFFERS, uint t [[thread_position_in_grid]]) {
+kernel void node_eval(BUFFERS, uint tid [[thread_position_in_grid]]) {
+    uint lane = tid & 31u, t = tid >> 5;
     if (t >= P.B) return;
     device int *ni = NI + t * NI_N;
     if (!ni[NI_ACTIVE]) return;
     device ulong *nd = ND + t * ND_N;
     device ulong *st = SUM + ulong(t) * 3 * P.K;
     f64 wn = nd[ND_WN];
+    for (uint k = lane; k < P.K; k += 32u) st[2 * P.K + k] = f64_div(st[k], wn);
+    if (lane != 0) return;
     f64 Kf = f64_from_float(float(P.K));
-    for (uint k = 0; k < P.K; ++k) st[2 * P.K + k] = f64_div(st[k], wn);
     int n = ni[NI_END] - ni[NI_START];
     bool leaf = ni[NI_DEPTH] >= ni[NI_MAXDEPTH] || n < ni[NI_MSS] || n < 2 * ni[NI_MSL] ||
                 f64_lt(wn, f64_mul(F64_TWO, nd[ND_MWL]));
-    if (ni[NI_FIRST]) {
-        f64 imp = f64_div(nd[ND_SQ], wn);
-        for (uint k = 0; k < P.K; ++k) {
-            f64 m = f64_div(st[k], wn);
-            imp = f64_sub(imp, f64_mul(m, m));
+    if (!ni[NI_SPEC]) {
+        if (ni[NI_FIRST]) {
+            f64 imp = f64_div(nd[ND_SQ], wn);
+            for (uint k = 0; k < P.K; ++k) {
+                f64 m = f64_div(st[k], wn);
+                imp = f64_sub(imp, f64_mul(m, m));
+            }
+            nd[ND_IMP] = f64_div(imp, Kf);
         }
-        nd[ND_IMP] = f64_div(imp, Kf);
+        leaf = leaf || f64_le(nd[ND_IMP], F64_EPS);
     }
-    leaf = leaf || f64_le(nd[ND_IMP], F64_EPS);
     ni[NI_SPLIT] = leaf ? 0 : 1;
     ni[NI_FOUND] = 0;
-    // scaling exponents for the approximate search filter
     float amax = 0.0f;
     for (uint k = 0; k < P.K; ++k) amax = max(amax, AB[t * P.K + k]);
     int es = 0;
@@ -394,16 +423,18 @@ kernel void chain_sort(BUFFERS, uint gid [[thread_position_in_grid]]) {
     }
 }
 
-// Split search for one (tree, visited feature): BestSplitter loop with
-// MSE update/proxy, exact binary64 sums, and a certified float filter that
-// skips the exact proxy where it cannot beat the current best.
-kernel void scan(BUFFERS, uint gid [[thread_position_in_grid]]) {
+// Split search: one SIMD group per (tree, visited feature). Each lane owns
+// the running sums of outputs lane, lane+32, ...; the BestSplitter control
+// flow is uniform across the group. Sums are exact binary64; a certified float
+// filter skips the exact proxy where it cannot beat the current best.
+kernel void scan(BUFFERS, uint tid [[thread_position_in_grid]]) {
+    uint lane = tid & 31u, gid = tid >> 5;
     uint t = gid / P.F, vi = gid % P.F;
     if (t >= P.B) return;
     device int *ni = NI + t * NI_N;
     if (!ni[NI_ACTIVE] || !ni[NI_SPLIT] || int(vi) >= ni[NI_NVISIT]) return;
     device int *si = SI + gid * SI_N;
-    device ulong *sc = SC + ulong(gid) * (P.K + 2);  // sum_left[K], wl, best
+    device ulong *sc = SC + ulong(gid) * (P.K + 2);
     if (P.chunk > 0 && si[SI_DONE]) return;
     int start = ni[NI_START], end = ni[NI_END];
     uint f = uint(ft(FT, P, t, FT_VISIT)[vi]);
@@ -415,18 +446,22 @@ kernel void scan(BUFFERS, uint gid [[thread_position_in_grid]]) {
     int msl = ni[NI_MSL];
     int shs = ni[NI_SHIFT_S], shw = ni[NI_SHIFT_W];
     bool use_filter = ni[NI_FILTER] != 0 && !DISABLE_FILTER;
+    uint kpl = (P.K + 31u) >> 5;
+    f64 sl[MAXKPL];
     int pos, p, bpos, bpprev, found;
     f64 wl, best;
     if (P.chunk == 0) {
-        for (uint k = 0; k < P.K; ++k) sc[k] = 0UL;
+        for (uint j = 0; j < kpl; ++j) sl[j] = 0UL;
         wl = 0UL; best = F64_NEG_INF;
         pos = start; p = start; bpos = end; bpprev = end; found = 0;
     } else {
+        for (uint j = 0; j < kpl; ++j) { uint k = lane + 32u * j; sl[j] = k < P.K ? sc[k] : 0UL; }
         wl = sc[P.K]; best = sc[P.K + 1];
         pos = si[SI_POS]; p = si[SI_P]; bpos = si[SI_BPOS]; bpprev = si[SI_BPPREV]; found = si[SI_FOUND];
     }
     float bestf = found ? f64_to_float_scaled(best, 2 * shs - shw) * (1.0f - 4.0e-7f) : -INFINITY;
     float Kf = float(P.K);
+    uint kproxy = P.K >= 4 ? (P.K & ~3u) : 0u;
     int budget = int(P.rows);
     while (p < end && budget > 0) {
         p += 1;
@@ -435,23 +470,28 @@ kernel void scan(BUFFERS, uint gid [[thread_position_in_grid]]) {
         budget -= 1;
         if (p == end) continue;
         if (p - start < msl || end - p < msl) continue;
-        // criterion.update(p)
         if ((p - pos) <= (end - p)) {
             for (int q = pos; q < p; ++q) {
                 int i = order[q];
                 f64 w = wv(W, P, t, i);
-                for (uint k = 0; k < P.K; ++k) sc[k] = f64_fma(w, yv(Y, P, i, k), sc[k]);
+                for (uint j = 0; j < kpl; ++j) {
+                    uint k = lane + 32u * j;
+                    if (k < P.K) sl[j] = f64_fma(w, yv(Y, P, i, k), sl[j]);
+                }
                 wl = f64_add(wl, w);
             }
             budget -= (p - pos);
         } else {
-            for (uint k = 0; k < P.K; ++k) sc[k] = st[k];
+            for (uint j = 0; j < kpl; ++j) { uint k = lane + 32u * j; sl[j] = k < P.K ? st[k] : 0UL; }
             wl = wn;
             for (int q = end - 1; q >= p; --q) {
                 int i = order[q];
                 f64 w = wv(W, P, t, i);
                 f64 nw = f64_neg(w);
-                for (uint k = 0; k < P.K; ++k) sc[k] = f64_fma(nw, yv(Y, P, i, k), sc[k]);
+                for (uint j = 0; j < kpl; ++j) {
+                    uint k = lane + 32u * j;
+                    if (k < P.K) sl[j] = f64_fma(nw, yv(Y, P, i, k), sl[j]);
+                }
                 wl = f64_sub(wl, w);
             }
             budget -= (end - p);
@@ -459,30 +499,29 @@ kernel void scan(BUFFERS, uint gid [[thread_position_in_grid]]) {
         pos = p;
         f64 wr = f64_sub(wn, wl);
         if (f64_lt(wl, mwl) || f64_lt(wr, mwl)) continue;
-        // certified float filter
         if (found && use_filter && isfinite(bestf)) {
             float wlf = f64_to_float_scaled(wl, shw), wrf = f64_to_float_scaled(wr, shw);
             float sl2 = 0.0f, sr2 = 0.0f, err = 0.0f;
-            for (uint k = 0; k < P.K; ++k) {
-                float a = f64_to_float_scaled(sc[k], shs);
-                float tk = f64_to_float_scaled(st[k], shs);
-                float r = tk - a;
-                float ab = ldexp(AB[t * P.K + k], -shs);
-                sl2 += a * a;
-                sr2 += r * r;
-                err += ab * (fabs(r) + ab);
+            for (uint j = 0; j < kpl; ++j) {
+                uint k = lane + 32u * j;
+                if (k < P.K) {
+                    float a = f64_to_float_scaled(sl[j], shs);
+                    float r = f64_to_float_scaled(st[k], shs) - a;
+                    float ab = ldexp(AB[t * P.K + k], -shs);
+                    sl2 += a * a;
+                    sr2 += r * r;
+                    err += ab * (fabs(r) + ab);
+                }
             }
+            sl2 = simd_sum(sl2); sr2 = simd_sum(sr2); err = simd_sum(err);
             float approx = sl2 / wlf + sr2 / wrf;
             float bound = approx * (Kf + 8.0f) * 2.4e-7f + err * 1.5e-6f / wrf + sl2 * 5.0e-7f / wlf + 1e-30f;
             if (isfinite(approx) && isfinite(bound) && approx + bound < bestf) continue;
         }
-        // exact proxy_impurity_improvement. The compiled loop is vectorised
-        // four outputs at a time with separate multiply and add; the remaining
-        // outputs use fused multiply-add.
-        uint kproxy = P.K >= 4 ? (P.K & ~3u) : 0u;
+        // exact proxy_impurity_improvement (sequential over k, computed by every lane)
         f64 pl = 0UL, pr = 0UL;
         for (uint k = 0; k < P.K; ++k) {
-            f64 a = sc[k];
+            f64 a = shuffle64(sl[k >> 5], ushort(k & 31u));
             f64 r = f64_sub(st[k], a);
             if (k < kproxy) {
                 pl = f64_add(pl, f64_mul(a, a));
@@ -498,9 +537,12 @@ kernel void scan(BUFFERS, uint gid [[thread_position_in_grid]]) {
             bestf = f64_to_float_scaled(best, 2 * shs - shw) * (1.0f - 4.0e-7f);
         }
     }
-    sc[P.K] = wl; sc[P.K + 1] = best;
-    si[SI_POS] = pos; si[SI_P] = p; si[SI_BPOS] = bpos; si[SI_BPPREV] = bpprev;
-    si[SI_FOUND] = found; si[SI_DONE] = p >= end ? 1 : 0;
+    for (uint j = 0; j < kpl; ++j) { uint k = lane + 32u * j; if (k < P.K) sc[k] = sl[j]; }
+    if (lane == 0) {
+        sc[P.K] = wl; sc[P.K + 1] = best;
+        si[SI_POS] = pos; si[SI_P] = p; si[SI_BPOS] = bpos; si[SI_BPPREV] = bpprev;
+        si[SI_FOUND] = found; si[SI_DONE] = p >= end ? 1 : 0;
+    }
 }
 
 // Combine the per-feature results in visit order (strict improvement wins).
@@ -530,10 +572,18 @@ kernel void decide(BUFFERS, uint t [[thread_position_in_grid]]) {
     float a = x[order[bpprev]], b = x[order[bpos]];
     nd[ND_XPREV] = as_type<uint>(a);
     nd[ND_XPOS] = as_type<uint>(b);
-    nd[ND_THR] = f64_add(f64_mul(f64_from_float(a), F64_HALF), f64_mul(f64_from_float(b), F64_HALF));
+    f64 thr = f64_add(f64_mul(f64_from_float(a), F64_HALF), f64_mul(f64_from_float(b), F64_HALF));
+    nd[ND_THR] = thr;
+    // Node samples satisfy x <= a or x >= b, so x <= thr reduces to a float test.
+    ni[NI_GEB] = f64_le(f64_from_float(b), thr) ? 1 : 0;
 }
 
-// partition_samples_final on the order left by the last sorted feature.
+inline float left_cutoff(device const int *ni, device const ulong *nd) {
+    return as_type<float>(uint(ni[NI_GEB] ? nd[ND_XPOS] : nd[ND_XPREV]));
+}
+
+// partition_samples_final on the order left by the last sorted feature, then
+// archive the resulting order for the deferred impurity computation.
 kernel void partition(BUFFERS, uint t [[thread_position_in_grid]]) {
     if (t >= P.B) return;
     device int *ni = NI + t * NI_N;
@@ -544,17 +594,21 @@ kernel void partition(BUFFERS, uint t [[thread_position_in_grid]]) {
     device int *s = S + ulong(t) * P.M;
     for (int p = start; p < end; ++p) s[p] = fo[p];
     device const float *x = X + ulong(ni[NI_BFEAT]) * P.n;
-    f64 thr = ND[t * ND_N + ND_THR];
+    float cut = left_cutoff(ni, ND + t * ND_N);
     int ps = start, pe = end;
     while (ps < pe) {
-        if (f64_le(f64_from_float(x[s[ps]]), thr)) ps += 1;
+        if (x[s[ps]] <= cut) ps += 1;
         else { pe -= 1; int tmp = s[ps]; s[ps] = s[pe]; s[pe] = tmp; }
+    }
+    if (ni[NI_SPEC]) {
+        device int *arc = ARC + ulong(t) * P.arc_cap + uint(ni[NI_ARCOFF]);
+        for (int p = start; p < end; ++p) arc[p - start] = s[p];
     }
 }
 
-// criterion.reset(); criterion.update(best_pos); children_impurity sums.
-kernel void children_init(BUFFERS, uint gid [[thread_position_in_grid]]) {
-    uint t = gid / (P.K + 2), j = gid % (P.K + 2);
+// criterion.reset(); criterion.update(best_pos), lanes over outputs.
+kernel void children_init(BUFFERS, uint tid [[thread_position_in_grid]]) {
+    uint lane = tid & 31u, t = tid >> 5;
     if (t >= P.B) return;
     device int *ni = NI + t * NI_N;
     if (!ni[NI_ACTIVE] || !ni[NI_SPLIT] || !ni[NI_FOUND]) return;
@@ -564,30 +618,46 @@ kernel void children_init(BUFFERS, uint gid [[thread_position_in_grid]]) {
     device ulong *st = SUM + ulong(t) * 3 * P.K;
     bool forward = (pos - start) <= (end - pos);
     int off = int(P.chunk * P.rows);
-    if (j <= P.K) {
-        f64 acc;
-        if (P.chunk == 0) acc = forward ? 0UL : (j < P.K ? st[j] : nd[ND_WN]);
-        else acc = j < P.K ? st[P.K + j] : nd[ND_WL];
-        if (forward) {
-            int lo = start + off, hi = min(pos, lo + int(P.rows));
-            for (int p = lo; p < hi; ++p) {
-                int i = s[p];
-                f64 w = wv(W, P, t, i);
-                acc = j < P.K ? f64_fma(w, yv(Y, P, i, j), acc) : f64_add(acc, w);
+    uint kpl = (P.K + 31u) >> 5;
+    f64 acc[MAXKPL];
+    f64 wl;
+    for (uint j = 0; j < kpl; ++j) {
+        uint k = lane + 32u * j;
+        if (k >= P.K) { acc[j] = 0UL; continue; }
+        if (P.chunk == 0) acc[j] = forward ? 0UL : st[k];
+        else acc[j] = st[P.K + k];
+    }
+    if (P.chunk == 0) wl = forward ? 0UL : nd[ND_WN];
+    else wl = nd[ND_WL];
+    if (forward) {
+        int lo = start + off, hi = min(pos, lo + int(P.rows));
+        for (int p = lo; p < hi; ++p) {
+            int i = s[p];
+            f64 w = wv(W, P, t, i);
+            for (uint j = 0; j < kpl; ++j) {
+                uint k = lane + 32u * j;
+                if (k < P.K) acc[j] = f64_fma(w, yv(Y, P, i, k), acc[j]);
             }
-        } else {
-            int hi = end - 1 - off, lo = max(pos, hi - int(P.rows) + 1);
-            for (int p = hi; p >= lo; --p) {
-                int i = s[p];
-                f64 w = wv(W, P, t, i);
-                acc = j < P.K ? f64_fma(f64_neg(w), yv(Y, P, i, j), acc) : f64_sub(acc, w);
-            }
+            wl = f64_add(wl, w);
         }
-        if (j < P.K) st[P.K + j] = acc; else nd[ND_WL] = acc;
     } else {
-        // children_impurity: with sample weights and K >= 8 the compiled loop
-        // computes (w*y)*y with two roundings for the first 8*floor(K/8) outputs.
-        f64 acc = P.chunk == 0 ? 0UL : nd[ND_SQL];
+        int hi = end - 1 - off, lo = max(pos, hi - int(P.rows) + 1);
+        for (int p = hi; p >= lo; --p) {
+            int i = s[p];
+            f64 w = wv(W, P, t, i);
+            f64 nw = f64_neg(w);
+            for (uint j = 0; j < kpl; ++j) {
+                uint k = lane + 32u * j;
+                if (k < P.K) acc[j] = f64_fma(nw, yv(Y, P, i, k), acc[j]);
+            }
+            wl = f64_sub(wl, w);
+        }
+    }
+    for (uint j = 0; j < kpl; ++j) { uint k = lane + 32u * j; if (k < P.K) st[P.K + k] = acc[j]; }
+    if (lane == 0) nd[ND_WL] = wl;
+    if (lane == 0 && !ni[NI_SPEC]) {
+        // synchronous mode: children_impurity's sq_sum_left
+        f64 sq = P.chunk == 0 ? 0UL : nd[ND_SQL];
         uint ksq = (!ni[NI_SWNONE] && P.K >= 8) ? (P.K & ~7u) : 0u;
         int lo = start + off, hi = min(pos, lo + int(P.rows));
         for (int p = lo; p < hi; ++p) {
@@ -596,18 +666,18 @@ kernel void children_init(BUFFERS, uint gid [[thread_position_in_grid]]) {
             for (uint k = 0; k < P.K; ++k) {
                 f64 y = yv(Y, P, i, k);
                 f64 wy = f64_mul(w, y);
-                acc = k < ksq ? f64_add(acc, f64_mul(wy, y)) : f64_fma(wy, y, acc);
+                sq = k < ksq ? f64_add(sq, f64_mul(wy, y)) : f64_fma(wy, y, sq);
             }
         }
-        nd[ND_SQL] = acc;
+        nd[ND_SQL] = sq;
     }
 }
 
-// children_impurity and impurity_improvement.
+// children_impurity and impurity_improvement (synchronous mode only).
 kernel void children_eval(BUFFERS, uint t [[thread_position_in_grid]]) {
     if (t >= P.B) return;
     device int *ni = NI + t * NI_N;
-    if (!ni[NI_ACTIVE] || !ni[NI_SPLIT] || !ni[NI_FOUND]) return;
+    if (!ni[NI_ACTIVE] || !ni[NI_SPLIT] || !ni[NI_FOUND] || ni[NI_SPEC]) return;
     device ulong *nd = ND + t * ND_N;
     device const ulong *st = SUM + ulong(t) * 3 * P.K;
     f64 wn = nd[ND_WN], wl = nd[ND_WL];
@@ -642,10 +712,56 @@ kernel void split_lists(BUFFERS, uint gid [[thread_position_in_grid]]) {
     device const int *src = list_ptr(L, P, par, t, f);
     device int *dst = list_ptr(L, P, 1 - par, t, f);
     device const float *xb = X + ulong(ni[NI_BFEAT]) * P.n;
-    f64 thr = ND[t * ND_N + ND_THR];
+    float cut = left_cutoff(ni, ND + t * ND_N);
     int a = start, b = pos;
     for (int p = start; p < end; ++p) {
         int i = src[p];
-        if (f64_le(f64_from_float(xb[i]), thr)) dst[a++] = i; else dst[b++] = i;
+        if (xb[i] <= cut) dst[a++] = i; else dst[b++] = i;
     }
+}
+
+// ------------------------------------------------------------------------
+// Deferred impurity sums over archived node orders. Each task is one
+// sequential binary64 chain; tasks are independent.
+// kind 0: Criterion.init sq_sum_total; kind 1: children_impurity sq_sum_left.
+// ------------------------------------------------------------------------
+struct DParams {
+    uint n;
+    uint K;
+    uint ntasks;
+    uint chunk;
+    uint rows;
+    uint arc_cap;
+    uint pad0;
+    uint pad1;
+};
+
+kernel void deferred_sq(device const ulong *Y [[buffer(0)]],
+                        device const ulong *W [[buffer(1)]],
+                        device const int *ARC [[buffer(2)]],
+                        device const int *TASK [[buffer(3)]],
+                        device ulong *ACC [[buffer(4)]],
+                        constant DParams &D [[buffer(5)]],
+                        uint g [[thread_position_in_grid]]) {
+    if (g >= D.ntasks) return;
+    device const int *task = TASK + g * 8;
+    int t = task[0], off = task[1], m = task[2], kind = task[3], swnone = task[4];
+    int lo = int(D.chunk * D.rows);
+    if (lo >= m && D.chunk > 0) return;
+    int hi = min(m, lo + int(D.rows));
+    device const int *arc = ARC + ulong(t) * D.arc_cap + uint(off);
+    device const ulong *w = W + ulong(t) * D.n;
+    uint ksq = (kind == 1 && !swnone && D.K >= 8) ? (D.K & ~7u) : 0u;
+    f64 acc = D.chunk == 0 ? 0UL : ACC[g];
+    for (int p = lo; p < hi; ++p) {
+        int i = arc[p];
+        f64 wi = w[i];
+        device const ulong *yr = Y + ulong(i) * D.K;
+        for (uint k = 0; k < D.K; ++k) {
+            f64 y = yr[k];
+            f64 wy = f64_mul(wi, y);
+            acc = k < ksq ? f64_add(acc, f64_mul(wy, y)) : f64_fma(wy, y, acc);
+        }
+    }
+    ACC[g] = acc;
 }

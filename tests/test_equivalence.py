@@ -138,3 +138,27 @@ def test_output_count_boundaries(outputs, w):
     sk = SkTree(**params).fit(X, y, sample_weight=sw)
     gpu = smf.DecisionTreeRegressor(**params).fit(X, y, sample_weight=sw)
     assert_same_trees([sk], [gpu])
+
+
+def test_pure_nodes_trigger_exact_fallback():
+    # Large pure regions give nodes with impurity <= EPSILON, which scikit-learn
+    # turns into leaves. The speculative build must detect and rebuild them.
+    X, y = make_data("discrete", n=1500, k=3, seed=4)
+    y[X[:, 0] == 0] = 1.0
+    y[X[:, 1] == 3] = -2.5
+    w = weights("counts", len(X))
+    params = dict(max_depth=None, random_state=0)
+    sk = SkTree(**params).fit(X, y, sample_weight=w)
+    gpu = smf.DecisionTreeRegressor(**params).fit(X, y, sample_weight=w)
+    assert_same_trees([sk], [gpu])
+
+
+@pytest.mark.parametrize("case", TREE_CASES[:4], ids=lambda c: c["data"])
+def test_synchronous_mode(case):
+    X, y = make_data(case["data"], k=9)
+    w = weights(case["w"], len(X))
+    sk = SkTree(**case["params"]).fit(X, y, sample_weight=w)
+    gpu = smf.DecisionTreeRegressor(**case["params"])
+    gpu.metal_options = {"speculative": False, "rows_per_chunk": 211}
+    gpu.fit(X, y, sample_weight=w)
+    assert_same_trees([sk], [gpu])
