@@ -272,6 +272,7 @@ class HistForestBuilder:
         self.big = big
         self.sm_min = sm_min
         self._backend = None
+        self._bins = None  # (X, bins, edges) of the last input, reused by warm-start refits
 
     def _get_backend(self):
         if self._backend is None:
@@ -285,7 +286,11 @@ class HistForestBuilder:
         backend = self._get_backend()
         stats = HistStats(backend=backend.name)
         t0 = time.perf_counter()
-        bins, edges = make_bins(X)
+        if self._bins is not None and self._bins[0] is X:
+            bins, edges = self._bins[1], self._bins[2]   # the reference keeps X alive, so `is` is safe
+        else:
+            bins, edges = make_bins(X)
+            self._bins = (X, bins, edges)
         stats.binning_seconds = time.perf_counter() - t0
         y = np.ascontiguousarray(y, dtype=np.float64)
         if y.ndim == 1:

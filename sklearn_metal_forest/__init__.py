@@ -12,4 +12,4 @@ from ._estimators import (DecisionTreeRegressor, HistDecisionTreeRegressor, Hist
 
 __all__ = ["DecisionTreeRegressor", "RandomForestRegressor", "HistDecisionTreeRegressor",
            "HistRandomForestRegressor", "Unsupported"]
-__version__ = "0.2.0.dev0"
+__version__ = "0.2.0"
