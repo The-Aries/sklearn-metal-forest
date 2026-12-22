@@ -95,3 +95,34 @@ def test_gpu_histograms_are_used(backend):
     case = CASES[4]
     est = fit_tree(backend, case)
     assert "+cpu" in est.hist_backend_
+
+
+@pytest.mark.parametrize("backend", [b for b in BACKENDS if b != "cpu"])
+def test_gpu_memory_is_released(backend, monkeypatch):
+    """Regression: every fit used to keep its bins, targets, weights and indices."""
+    from sklearn_metal_forest import _estimators
+
+    monkeypatch.setattr(_estimators, "_hist_builders", {})
+    X, y = make_data("mixed", k=34)
+    used = []
+    for _ in range(4):
+        est = smf.HistRandomForestRegressor(n_estimators=6, max_depth=6, random_state=0)
+        est.hist_options = {**options(backend), "max_batch": 2}
+        est.fit(X, y)
+        (builder,) = _estimators._hist_builders.values()
+        engine = builder._backend.engine
+        assert builder._backend.qy is None and builder._backend.idx is None
+        if backend == "metal":
+            assert engine._buffers == {} and engine._qn is None
+            used.append(engine.dev.device.currentAllocatedSize())
+        else:
+            assert engine._dev == {} and engine.binsT_host is None
+            from sklearn_metal_forest._hist_cuda import cp
+            used.append(cp.get_default_memory_pool().total_bytes())
+    assert used[-1] <= used[1]
+
+    # a failed build releases its data too
+    monkeypatch.setattr("sklearn_metal_forest._hist_core.build_batch", lambda *a: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        est.fit(X, y)
+    assert builder._backend.qy is None

@@ -23,6 +23,9 @@ class PythonBackend:
 
     name = "python"
 
+    def release(self):
+        self.bins = self.qy = self.qyy = self.w = self.idx = None
+
     def set_data(self, bins):
         self.bins = bins
 

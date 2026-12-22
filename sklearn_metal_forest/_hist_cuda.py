@@ -119,6 +119,17 @@ class CudaHistEngine:
         free, total = cp.cuda.runtime.memGetInfo()
         self.max_bytes = max_bytes or int(free * 0.5)
         self._dev = {}
+        self.binsT_host = None
+
+    def release(self, arr):
+        for key in [k for k, (host, _) in self._dev.items() if host is arr]:
+            del self._dev[key]
+
+    def release_all(self):
+        self._dev.clear()
+        self.binsT_host = None
+        cp.get_default_memory_pool().free_all_blocks()
+        cp.get_default_pinned_memory_pool().free_all_blocks()
 
     def array(self, shape, dtype):
         return np.empty(shape, dtype)

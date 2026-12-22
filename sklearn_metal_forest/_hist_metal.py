@@ -21,13 +21,11 @@ class MetalHistEngine:
         if not _metal.available():
             raise RuntimeError("Metal is not available")
         self.dev = _metal.Device(["hist.metal"], {"HG": GROUP})
+        self.release_all()
+
+    def release_all(self):
         self._buffers = {}
-        self._H = None
-        self._tasks = None
-        self._gtasks = None
-        self._qn = None
-        self._bn = None
-        self.binsT = None
+        self._H = self._tasks = self._gtasks = self._qn = self._bn = self.binsT = None
 
     def array(self, shape, dtype):
         dtype = np.dtype(dtype)
@@ -38,7 +36,7 @@ class MetalHistEngine:
         return arr
 
     def release(self, arr):
-        self._buffers.pop(arr.__array_interface__["data"][0], None)
+        del self._buffers[arr.__array_interface__["data"][0]]
 
     def _buf(self, arr):
         return self._buffers[arr.__array_interface__["data"][0]]
@@ -51,6 +49,8 @@ class MetalHistEngine:
         return cur[0]
 
     def set_bins(self, bins):
+        if self.binsT is not None:
+            self.release(self.binsT)
         self.binsT = self.array((bins.shape[1], bins.shape[0]), np.uint8)
         self.binsT[...] = bins.T
 

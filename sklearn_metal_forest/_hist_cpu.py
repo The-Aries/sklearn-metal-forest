@@ -245,35 +245,40 @@ class CpuBackend:
         self._rate_g = None    # samples x features per second, measured
         self._rate_c = None
         self.name = "cpu" if engine is None else f"{engine.name}+cpu"
-        self._owned = []
+        self.release()
 
-    def _alloc(self, shape, dtype):
-        if self.engine is None:
-            return np.empty(shape, dtype)
-        arr = self.engine.array(shape, dtype)
-        self._owned.append(arr)
-        return arr
+    def release(self):
+        """Drop the data of the last build, including the engine's device memory."""
+        self.bins = self.binsT = self.qy = self.qyy = self.w = self.idx = self.tmp = None
+        if self.engine is not None:
+            self.engine.release_all()
 
-    def _copy(self, src, dtype):
-        arr = self._alloc(src.shape, dtype)
+    def _load(self, attr, src, dtype):
+        """Replace array ``attr`` (engine-visible) by a copy of ``src``."""
+        old = getattr(self, attr)
+        setattr(self, attr, None)
+        if old is not None and self.engine is not None:
+            self.engine.release(old)
+        del old
+        arr = np.empty(src.shape, dtype) if self.engine is None else self.engine.array(src.shape, dtype)
         arr[...] = src
-        return arr
+        setattr(self, attr, arr)
 
     def set_data(self, bins):
-        self.bins = self._copy(np.ascontiguousarray(bins), np.uint8)
+        self._load("bins", bins, np.uint8)
         self.binsT = np.ascontiguousarray(np.asarray(bins).T)  # sample-major copy (CPU)
         if self.engine is not None:
             self.engine.set_bins(bins)
 
     def set_targets(self, qy, qyy):
-        self.qy = self._copy(qy, np.int64)
+        self._load("qy", qy, np.int64)
         self.qyy = np.ascontiguousarray(qyy)  # CPU only
 
     def load_trees(self, tasks):
-        self.w = self._copy(np.stack([t.wq for t in tasks]), np.uint32)
+        self._load("w", np.stack([t.wq for t in tasks]), np.uint32)
         sizes = [len(t.idx) for t in tasks]
         offsets = list(np.concatenate(([0], np.cumsum(sizes)[:-1])).astype(np.int64))
-        self.idx = self._copy(np.concatenate([t.idx for t in tasks]).astype(np.int32), np.int32)
+        self._load("idx", np.concatenate([t.idx for t in tasks]), np.int32)
         self.tmp = np.empty_like(np.asarray(self.idx))
         return offsets
 

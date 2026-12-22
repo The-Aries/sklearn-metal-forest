@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sklearn-metal-forest"
-version = "0.2.0"
+version = "0.2.1"
 description = "scikit-learn random forests on the GPU: bit-identical replay on Apple GPUs, and a deterministic histogram forest that gives identical models on every CPU and GPU"
 readme = "README.md"
 license = "BSD-3-Clause"

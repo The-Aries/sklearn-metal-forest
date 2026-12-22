@@ -300,15 +300,18 @@ class HistForestBuilder:
         y2 = y * y
         y2_max = float(np.max(y2)) if y.size else 0.0
         tasks = [prepare_task(job, n, y_absmax, y2_max) for job in jobs]
-        backend.set_data(bins)
         groups = {}
         for task in tasks:
             groups.setdefault((task.sy, task.syy), []).append(task)
-        for (sy, syy), group in groups.items():
-            qy = np.rint(np.ldexp(y, sy)).astype(np.int64)
-            qyy = np.rint(np.ldexp(y2, syy)).astype(np.int64)
-            backend.set_targets(qy, qyy)
-            for i in range(0, len(group), self.max_batch):
-                build_batch(backend, group[i:i + self.max_batch], edges, stats)
+        try:
+            backend.set_data(bins)
+            for (sy, syy), group in groups.items():
+                qy = np.rint(np.ldexp(y, sy)).astype(np.int64)
+                qyy = np.rint(np.ldexp(y2, syy)).astype(np.int64)
+                backend.set_targets(qy, qyy)
+                for i in range(0, len(group), self.max_batch):
+                    build_batch(backend, group[i:i + self.max_batch], edges, stats)
+        finally:
+            backend.release()  # builders are cached; an idle one must not hold the data
         stats.wall_seconds = time.perf_counter() - t_all
         return stats
